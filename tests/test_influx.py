@@ -163,3 +163,86 @@ def test_influx_failure_does_not_advance_cursor(conn, tmp_path, monkeypatch):
 
 def test_export_skipped_without_config(conn, tmp_path):
     assert export_influx(conn, make_settings(tmp_path, timezone=ZoneInfo("UTC"))) == 0
+
+
+def two_days(conn):
+    sync_sources(
+        conn, [FakeSource([event("2026-07-24T10:00:00+00:00"), event()])], BERLIN
+    )
+
+
+def test_range_inclusive(conn, tmp_path, influx):
+    two_days(conn)
+    settings = influx_settings(tmp_path, ha_url="http://ha.test", ha_token="test")
+    from screentime.exporter import export_all
+
+    first = date(2026, 7, 24)
+    result = export_all(conn, settings, to_date=first)
+    assert result.ha_status == "skipped"
+    assert [d["start"] for d in influx.deletes()] == ["2026-07-23T22:00:00+00:00"]
+    influx.calls.clear()
+    export_influx(conn, settings, from_date=first, to_date=first, daily=True)
+    assert len(influx.deletes()) == 1
+    assert conn.execute("SELECT COUNT(*) FROM influx_sync_cursors").fetchone()[0] == 0
+    influx.calls.clear()
+    export_influx(conn, settings, from_date=first, to_date=first, daily=True)
+    assert len(influx.deletes()) == 1
+
+
+def test_invalid_range(capsys):
+    from screentime.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["export", "--from", "2026-07-25", "--to", "2026-07-24"])
+    assert exc.value.code == 2
+    assert "--from must be on or before --to" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", ["none", "data", "bucket", "range", "bulk"])
+def test_daily_resume(conn, tmp_path, influx, monkeypatch, capsys, change):
+    from screentime.influx import _Client
+
+    two_days(conn)
+    settings = influx_settings(tmp_path)
+    send = _Client._send
+
+    def interrupt(client, batch):
+        if len(influx.deletes()) == 2:
+            raise KeyboardInterrupt
+        return send(client, batch)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Client, "_send", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            export_influx(conn, settings, daily=True)
+    assert [kind for kind, body in influx.calls] == ["delete", "write", "delete"]
+    assert conn.execute("SELECT COUNT(*) FROM influx_sync_cursors").fetchone()[0] == 0
+    if change == "data":
+        sync_sources(conn, [FakeSource([event("2026-07-24T12:00:00+00:00")])], BERLIN)
+    if change == "bucket":
+        settings = influx_settings(tmp_path, influx_bucket="another")
+    if change == "bulk":
+        influx.status = 500
+        with pytest.raises(RuntimeError):
+            export_influx(conn, settings)
+        influx.status = 204
+    influx.calls.clear()
+    stop = date(2026, 7, 25) if change == "range" else None
+    assert export_influx(conn, settings, daily=True, to_date=stop) > 0
+    assert len(influx.deletes()) == (1 if change == "none" else 2)
+    out = capsys.readouterr()
+    assert not out.out
+    assert "[2/2] 2026-07-25" in out.err
+    if change != "range":
+        assert export_influx(conn, settings) == 0
+
+
+def test_daily_dst_and_devices(conn, tmp_path, influx):
+    # Berlin's spring transition has a 23-hour local day.
+    when = "2026-03-29T12:00:00+00:00"
+    sync_sources(conn, [FakeSource([event(when), event(when, device=MAC)])], BERLIN)
+    export_influx(conn, influx_settings(tmp_path), daily=True)
+    assert len({d["predicate"] for d in influx.deletes()}) == 2
+    for deletion in influx.deletes():
+        assert deletion["start"] == "2026-03-28T23:00:00+00:00"
+        assert deletion["stop"] == "2026-03-29T21:59:59.999999+00:00"

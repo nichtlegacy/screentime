@@ -22,16 +22,20 @@ def export_all(
     settings: Settings,
     *,
     from_date: date | None = None,
+    to_date: date | None = None,
+    daily: bool = False,
 ) -> ExportResult:
     result = ExportResult()
     if integration_complete(settings, "influx"):
         try:
-            result.points_written = export_influx(conn, settings, from_date=from_date)
+            result.points_written = export_influx(
+                conn, settings, from_date=from_date, to_date=to_date, daily=daily
+            )
             result.influx_status = "success"
         except Exception as exc:
             result.influx_status = "failed"
             result.errors.append(f"InfluxDB: {exc}")
-    if integration_complete(settings, "ha") and from_date is None:
+    if integration_complete(settings, "ha") and from_date is None and to_date is None:
         try:
             export_home_assistant(conn, settings)
             result.ha_status = "success"

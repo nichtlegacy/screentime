@@ -136,7 +136,7 @@ v2 replaces the CSV, `.env` and `aw-import-screentime` with one installed tool. 
 |---|---|
 | `screentime setup` | interactive setup and launchd agent; `--yes` for scripted installs, `--uninstall [--purge]` to remove |
 | `screentime run` | sync all sources, then export to the configured sinks (what the agent runs) |
-| `screentime sync` / `export [--from DATE]` | only read the sources / only export, optionally re-sending from a date |
+| `screentime sync` / `export [--from DATE] [--to DATE] [--daily]` | only read the sources / only export, optionally replaying an inclusive date range or one device-day at a time |
 | `screentime summary` | report for `--week`, `--day` or `--from`/`--to`, per `--device`, as `text`, `markdown` or `json` |
 | `screentime dump` | sessions or `--daily` totals as CSV or JSON |
 | `screentime apps unknown` / `apps lookup <id>` | apps that still have a guessed name / look one bundle id up (installed app, then App Store) |

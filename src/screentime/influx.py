@@ -29,15 +29,17 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from datetime import UTC, date, datetime, time, timedelta
+from hashlib import sha256
 import json
 import sqlite3
+import sys
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
 
 from .config import Settings, integration_complete
-from .db import now_utc_iso, parse_timestamp, set_state, transaction
+from .db import get_state, now_utc_iso, parse_timestamp, set_state, transaction
 
 PLATFORM_LABELS = {"iphone": "iPhone", "ipad": "iPad", "mac": "Mac"}
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -260,13 +262,14 @@ class _Client:
 
 
 def touched_days(
-    conn: sqlite3.Connection, from_date: date | None = None
+    conn: sqlite3.Connection, from_date: date | None = None, to_date: date | None = None
 ) -> list[sqlite3.Row]:
-    """Device days to export: since ``from_date``, else changed since the cursor."""
+    """Device days to export: in the inclusive range, else changed since the cursor."""
     select = "SELECT day, device_id, updated_at FROM daily_device_stats"
-    if from_date is not None:
+    if from_date is not None or to_date is not None:
         return conn.execute(
-            f"{select} WHERE day >= ?", (from_date.isoformat(),)
+            f"{select} WHERE day BETWEEN ? AND ?",
+            ((from_date or date.min).isoformat(), (to_date or date.max).isoformat()),
         ).fetchall()
     cursor = conn.execute(
         "SELECT updated_at FROM influx_sync_cursors WHERE destination='influx'"
@@ -280,39 +283,50 @@ def export_influx(
     settings: Settings,
     *,
     from_date: date | None = None,
+    to_date: date | None = None,
+    daily: bool = False,
     batch_size: int = 5000,
 ) -> int:
     """Rewrite every touched (device, day) in InfluxDB; return points written.
 
-    ``from_date`` re-sends all days from that local date and leaves the
-    incremental cursor alone.
+    Either date bound requests a replay and leaves the incremental cursor alone.
     """
     if not integration_complete(settings, "influx"):
         return 0
-    rows = touched_days(conn, from_date)
+    rows = touched_days(conn, from_date, to_date)
     if not rows:
         return 0
-    by_device: dict[str, set[date]] = defaultdict(set)
-    for row in rows:
-        by_device[row["device_id"]].add(date.fromisoformat(row["day"]))
     client = _Client(settings)
     tz = settings.timezone
     written = 0
-    # ponytail: the cursor only advances once everything is written, so a
-    # failed first export starts over; fine at Screen Time volumes.
-    for device in conn.execute("SELECT * FROM devices").fetchall():
-        days = by_device.get(device["device_id"])
-        if not days:
-            continue
-        for first, last in _runs(sorted(days)):
-            client.delete(
-                device["device_id"],
-                _midnight(first, tz),
-                _midnight(last + timedelta(days=1), tz),
-            )
-        written += client.write(_device_lines(conn, device, days, tz), batch_size)
+    # An intervening bulk delete can invalidate previously written days.
+    checkpoint = get_state(conn, "influx_daily")
+    if daily:
+        written = _export_daily(
+            conn, client, rows, from_date, to_date, batch_size, checkpoint
+        )
+    else:
+        if checkpoint:
+            with transaction(conn):
+                conn.execute("DELETE FROM service_state WHERE key='influx_daily'")
+        by_device: dict[str, set[date]] = defaultdict(set)
+        for row in rows:
+            by_device[row["device_id"]].add(date.fromisoformat(row["day"]))
+        for device in conn.execute("SELECT * FROM devices").fetchall():
+            days = by_device.get(device["device_id"])
+            if not days:
+                continue
+            for first, last in _runs(sorted(days)):
+                client.delete(
+                    device["device_id"],
+                    _midnight(first, tz),
+                    _midnight(last + timedelta(days=1), tz),
+                )
+            written += client.write(_device_lines(conn, device, days, tz), batch_size)
     with transaction(conn):
-        if from_date is None:
+        if daily:
+            conn.execute("DELETE FROM service_state WHERE key='influx_daily'")
+        if from_date is None and to_date is None:
             conn.execute(
                 """INSERT INTO influx_sync_cursors(destination, updated_at)
                 VALUES ('influx', ?) ON CONFLICT(destination)
@@ -320,4 +334,66 @@ def export_influx(
                 (max(row["updated_at"] for row in rows),),
             )
         set_state(conn, "last_influx_success_at", now_utc_iso())
+    return written
+
+
+def _export_daily(
+    conn: sqlite3.Connection,
+    client: _Client,
+    rows: list[sqlite3.Row],
+    start: date | None,
+    stop: date | None,
+    batch_size: int,
+    checkpoint: str | None,
+) -> int:
+    """Resume the same destination and range, checking for edits since failure."""
+    settings = client.settings
+    tz = settings.timezone
+    scope = sha256(
+        json.dumps(
+            [
+                settings.influx_url,
+                settings.influx_org,
+                settings.influx_bucket,
+                str(tz),
+                str(start),
+                str(stop),
+            ]
+        ).encode()
+    ).hexdigest()
+    saved = json.loads(checkpoint or "{}")
+    done: dict[str, str] = saved["done"] if saved.get("scope") == scope else {}
+
+    def save_progress() -> None:
+        with transaction(conn):
+            set_state(conn, "influx_daily", json.dumps({"scope": scope, "done": done}))
+
+    if checkpoint and saved.get("scope") != scope:
+        save_progress()
+
+    devices = {d["device_id"]: d for d in conn.execute("SELECT * FROM devices")}
+    written = 0
+    rows.sort(key=lambda r: (r["day"], r["device_id"]))
+    for index, row in enumerate(rows, 1):
+        day = date.fromisoformat(row["day"])
+        device_id = row["device_id"]
+        device = devices[device_id]
+        lines = list(_device_lines(conn, device, {day}, tz))
+        digest = sha256("\n".join(lines).encode()).hexdigest()
+        key = f"{day}/{device_id}"
+        label = f"[{index}/{len(rows)}] {day} {device['platform']}"
+        if done.get(key) == digest:
+            print(f"{label} already exported", file=sys.stderr)
+            continue
+        print(f"{label} writing {len(lines)} points", file=sys.stderr)
+        # Invalidate old progress before deleting, even if the data later reverts.
+        if key in done:
+            del done[key]
+            save_progress()
+        client.delete(
+            device_id, _midnight(day, tz), _midnight(day + timedelta(days=1), tz)
+        )
+        written += client.write(lines, batch_size)
+        done[key] = digest
+        save_progress()
     return written
