@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, time
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -39,6 +40,9 @@ class Settings:
     request_timeout: float = 30.0
     lookup_enabled: bool = True  # iTunes lookup for unknown bundle ids
     lookup_country: str | None = None  # App Store storefront; None: system region
+    influx_connect_timeout: float | None = None
+    influx_write_timeout: float | None = None
+    influx_delete_timeout: float | None = None
 
 
 def config_path() -> Path:
@@ -110,6 +114,14 @@ def load_settings() -> Settings:
     ha = raw.get("home_assistant", {})
     lookup = raw.get("lookup", {})
 
+    def timeout(key: str) -> float | None:
+        value = influx.get(key)
+        if value is None:
+            return None
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"[influx] {key} must be a positive number of seconds")
+        return float(value)
+
     def pick(env: str, section: dict[str, Any], key: str) -> str | None:
         value = os.getenv(env) or section.get(key)
         return str(value) if value else None
@@ -130,6 +142,9 @@ def load_settings() -> Settings:
             str(k) for k, v in raw.get("devices", {}).items() if v is False
         ),
         apps=raw.get("apps", {}),
+        influx_connect_timeout=timeout("connect_timeout"),
+        influx_write_timeout=timeout("write_timeout"),
+        influx_delete_timeout=timeout("delete_timeout"),
         influx_url=(pick("INFLUX_URL", influx, "url") or "").rstrip("/") or None,
         influx_token=pick("INFLUX_TOKEN", influx, "token"),
         influx_org=pick("INFLUX_ORG", influx, "org"),
