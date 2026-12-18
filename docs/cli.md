@@ -98,3 +98,27 @@ day it starts on.
 
 Daily columns: `day, device_id, device, bundle_id, title, category,
 duration_s, sessions`. Sessions crossing midnight are split between days.
+
+## InfluxDB backfills
+
+Use local calendar dates. Both ends are inclusive. Either date flag selects
+InfluxDB only and leaves the incremental sync cursor unchanged.
+
+```bash
+screentime export --from 2026-07-01 --to 2026-07-07 --daily
+screentime export --to 2026-07-07       # all stored days through July 7
+screentime export --daily               # pending changes and normal Home Assistant export
+```
+
+By default the exporter groups adjacent days into a single delete per device.
+If large deletes time out, try `--daily`. It makes more requests but limits each
+delete and rewrite to one device and local day, oldest first. Progress goes to
+stderr so stdout remains JSON.
+
+After an interruption, repeat the same command. SQLite records each completed
+device-day after all its batches succeed. Unchanged completed days are skipped.
+A different destination, time zone or range starts a new backfill. A regular
+export with pending InfluxDB changes discards partial progress before deleting
+data, so resume before the next scheduled export when possible. A completed
+backfill clears its checkpoint. With no date flags, the incremental cursor
+advances only after all pending InfluxDB days succeed.

@@ -123,9 +123,15 @@ def _pipeline(conn: sqlite3.Connection, settings: Settings, *, export: bool) -> 
 
 
 def _export(
-    conn: sqlite3.Connection, settings: Settings, from_date: date | None
+    conn: sqlite3.Connection,
+    settings: Settings,
+    from_date: date | None,
+    to_date: date | None,
+    daily: bool,
 ) -> int:
-    result = export_all(conn, settings, from_date=from_date)
+    result = export_all(
+        conn, settings, from_date=from_date, to_date=to_date, daily=daily
+    )
     _print(result.__dict__)
     return 1 if result.errors else 0
 
@@ -191,6 +197,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=date.fromisoformat,
         help="re-send InfluxDB data from this local date (YYYY-MM-DD)",
     )
+    export.add_argument(
+        "--to",
+        dest="to_date",
+        type=date.fromisoformat,
+        help="re-send InfluxDB data through this local date (inclusive)",
+    )
+    export.add_argument(
+        "--daily",
+        action="store_true",
+        help="export InfluxDB one device and day at a time, resuming interrupted work",
+    )
     sub.add_parser("remap", help="reapply app names and categories")
     apps = sub.add_parser("apps", help="inspect app names and categories")
     apps_sub = apps.add_subparsers(dest="apps_command", required=True)
@@ -214,7 +231,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if (
+        args.command == "export"
+        and args.from_date
+        and args.to_date
+        and args.from_date > args.to_date
+    ):
+        parser.error("--from must be on or before --to")
     if args.command == "setup":
         return wizard.run_setup(args)
     if args.command == "run":
@@ -259,7 +284,9 @@ def main(argv: list[str] | None = None) -> int:
     actions: dict[str, Callable[[sqlite3.Connection], int]] = {
         "run": lambda conn: _pipeline(conn, settings, export=True),
         "sync": lambda conn: _pipeline(conn, settings, export=False),
-        "export": lambda conn: _export(conn, settings, args.from_date),
+        "export": lambda conn: _export(
+            conn, settings, args.from_date, args.to_date, args.daily
+        ),
         "remap": lambda conn: _remap(conn, settings),
         "apps": lambda conn: _apps_unknown(conn, args.limit),
     }
