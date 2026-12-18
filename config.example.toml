@@ -36,6 +36,12 @@ knowledgec = true  # this Mac's own usage
 # token = ""
 # org = "home"
 # bucket = "screentime"
+# Export timeouts in seconds per attempt (positive numbers).
+# connect_timeout = 30
+# write_timeout = 30
+# delete_timeout = 30
+# Transient write failures retry after 2, 4 and 8 seconds.
+# Deletes are never retried within an export.
 
 [home_assistant]
 # url = "http://homeassistant.local:8123"

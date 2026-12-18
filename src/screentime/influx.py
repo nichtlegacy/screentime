@@ -30,7 +30,9 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from datetime import UTC, date, datetime, time, timedelta
 import json
+import logging
 import sqlite3
+from time import sleep
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -213,20 +215,56 @@ class _Client:
 
     def post(self, path: str, body: str, content_type: str, **params: str) -> None:
         settings = self.settings
-        response = requests.post(
-            f"{settings.influx_url}/api/v2/{path}",
-            params={
-                "org": settings.influx_org,
-                "bucket": settings.influx_bucket,
-                **params,
-            },
-            headers={
-                "Authorization": f"Token {settings.influx_token}",
-                "Content-Type": content_type,
-            },
-            data=body.encode("utf-8"),
-            timeout=settings.request_timeout,
+        read_timeout = (
+            settings.influx_delete_timeout
+            if path == "delete"
+            else settings.influx_write_timeout
         )
+        timeout = (
+            settings.influx_connect_timeout or settings.request_timeout,
+            read_timeout or settings.request_timeout,
+        )
+        data = body.encode("utf-8")
+
+        def send() -> requests.Response:
+            return requests.post(
+                f"{settings.influx_url}/api/v2/{path}",
+                params={
+                    "org": settings.influx_org,
+                    "bucket": settings.influx_bucket,
+                    **params,
+                },
+                headers={
+                    "Authorization": f"Token {settings.influx_token}",
+                    "Content-Type": content_type,
+                },
+                data=data,
+                timeout=timeout,
+            )
+
+        # Replaying identical timestamped points is safe. A timed-out delete
+        # could still be running when the replacement points arrive.
+        delays = (2, 4, 8) if path == "write" else ()
+        for delay in delays:
+            try:
+                response = send()
+            except requests.exceptions.SSLError:
+                raise
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                reason = type(exc).__name__
+            else:
+                if response.status_code not in {408, 429, 500, 502, 503, 504}:
+                    break
+                # Leave explicit server backoff to a subsequent export.
+                if "Retry-After" in response.headers:
+                    break
+                reason = f"HTTP {response.status_code}"
+            logging.getLogger(__name__).warning(
+                "InfluxDB write failed (%s), retrying in %ds", reason, delay
+            )
+            sleep(delay)
+        else:
+            response = send()
         if response.status_code != 204:
             raise RuntimeError(
                 f"InfluxDB {path} failed with HTTP {response.status_code}: "
